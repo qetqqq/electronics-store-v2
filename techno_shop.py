@@ -1,108 +1,190 @@
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
-from typing import Optional
+from typing import Optional, Union
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import hmac
 import html
-import json
 import os
 import secrets
-import time
+import pymysql
 
 
-DATA_FILE = "shop_data.json"
+DB_CONFIG = {
+    "host": os.environ.get("MYSQL_HOST", "127.0.0.1"),
+    "port": int(os.environ.get("MYSQL_PORT", "3306")),
+    "user": os.environ.get("MYSQL_USER", "root"),
+    "password": os.environ.get("MYSQL_PASSWORD", "1234"),
+    "database": os.environ.get("MYSQL_DATABASE", "tech_shop_db"),
+    "charset": "utf8mb4",
+    "cursorclass": pymysql.cursors.DictCursor,
+    "autocommit": True,
+}
+
 COOKIE_AUTH = "ts_session"
-
-# Стартовый каталог, если shop_data.json ещё не создан
-DEFAULT_CATALOG = [
-    {"id": 1, "name": "Cable", "price": 100},
-    {"id": 2, "name": "Adapter", "price": 200},
-    {"id": 3, "name": "Hub", "price": 800},
-    {"id": 4, "name": "Keyboard", "price": 1500},
-]
+SESSIONS: dict[str, int] = {}
 
 
-def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
-    """Хеширует пароль с солью через PBKDF2."""
-    if salt is None:
-        salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000)
-    return salt, digest.hex()
+def hash_password(password: str) -> str:
+    """Хеширует пароль с солью через PBKDF2-HMAC-SHA256."""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    )
+    return f"pbkdf2_sha256${salt}${digest.hex()}"
 
 
-def verify_password(password: str, salt: str, expected_hex: str) -> bool:
-    """Сравнивает хеш пароля безопасно."""
-    _, actual_hex = hash_password(password, salt)
-    return hmac.compare_digest(actual_hex, expected_hex)
+def verify_password(password: str, stored_password: str) -> bool:
+    """Проверяет пароль (поддерживает и хеш pbkdf2, и исходный пароль)."""
+    if stored_password.startswith("pbkdf2_sha256$"):
+        parts = stored_password.split("$", 2)
+        if len(parts) != 3:
+            return False
+        _, salt, expected_hex = parts
+        actual_hex = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+        ).hex()
+        return hmac.compare_digest(actual_hex, expected_hex)
+    return hmac.compare_digest(password, stored_password)
 
 
-def load_state() -> dict:
-    """Загружает пользователей, товары, отзывы и сессии из JSON."""
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            data.setdefault("users", {})
-            data.setdefault("products", [item.copy() for item in DEFAULT_CATALOG])
-            data.setdefault("comments", [])
-            data.setdefault("sessions", {})
-            data.setdefault("next_product_id", 5)
-            data.setdefault("next_comment_id", 1)
-            return data
-
-    return {
-        "users": {},
-        "products": [item.copy() for item in DEFAULT_CATALOG],
-        "comments": [],
-        "sessions": {},
-        "next_product_id": 5,
-        "next_comment_id": 1,
-    }
+def ensure_default_roles() -> None:
+    """Добавляет роль User при необходимости, чтобы регистрация назначала её."""
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute("INSERT IGNORE INTO roles (name) VALUES ('Admin')")
+            cur.execute("INSERT IGNORE INTO roles (name) VALUES ('User')")
 
 
-def save_state(state: dict) -> None:
-    """Сохраняет состояние магазина в shop_data.json."""
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+def get_role_id(role_name: str) -> int:
+    """Возвращает id роли по названию."""
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM roles WHERE name = %s", (role_name,))
+            row = cur.fetchone()
+            if not row:
+                raise RuntimeError(f"Роль '{role_name}' не найдена в БД")
+            return int(row["id"])
 
 
-STATE = load_state()
+def format_price(value) -> Union[int, float]:
+    """Форматирует цену без лишних нулей после запятой."""
+    dec = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if dec == dec.to_integral_value():
+        return int(dec)
+    return float(dec)
 
 
-def raise_prices_below(products: list[dict], min_price: float) -> list[dict]:
-    """Поднимает цену каждого товара до min_price, если она ниже порога."""
-    for item in products:
-        if item["price"] < min_price:
-            item["price"] = min_price
-    return products
+def fetch_categories() -> list[dict]:
+    """Загружает категории товаров."""
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, name FROM categories ORDER BY id ASC")
+            return list(cur.fetchall())
 
 
-def apply_discount(
-        products: list[dict],
+def fetch_manufacturers() -> list[dict]:
+    """Загружает производителей."""
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, name FROM manufacturers ORDER BY id ASC")
+            return list(cur.fetchall())
+
+
+def fetch_products() -> list[dict]:
+    """Загружает товары вместе с категорией и производителем."""
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    p.id,
+                    p.model,
+                    p.price,
+                    p.warranty_months,
+                    p.category_id,
+                    p.manufacturer_id,
+                    c.name AS category_name,
+                    m.name AS manufacturer_name
+                FROM products p
+                JOIN categories c ON c.id = p.category_id
+                JOIN manufacturers m ON m.id = p.manufacturer_id
+                ORDER BY p.id ASC
+                """
+            )
+            rows = cur.fetchall()
+
+    return [
+        {
+            "id": r["id"],
+            "model": r["model"],
+            "price": format_price(r["price"]),
+            "warranty_months": r["warranty_months"],
+            "category_id": r["category_id"],
+            "manufacturer_id": r["manufacturer_id"],
+            "category_name": r["category_name"],
+            "manufacturer_name": r["manufacturer_name"],
+        }
+        for r in rows
+    ]
+
+
+def raise_prices_below_db(min_price: float) -> None:
+    """Поднимает цену товаров в products до min_price, если она ниже порога."""
+    min_dec = Decimal(str(min_price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE products SET price = %s WHERE price < %s",
+                (min_dec, min_dec),
+            )
+
+
+def apply_discount_db(
         discount_percent: float,
         min_price_to_discount: float = 0,
         round_to_int: bool = True,
-) -> list[dict]:
-    """Снижает цену товаров на discount_percent для позиций от min_price_to_discount."""
+) -> None:
+    """Применяет скидку в процентах в products для товаров от min_price_to_discount."""
     if not 0 <= discount_percent <= 100:
-        raise ValueError("Скидка должна быть от 0 до 100%")
+        raise ValueError("Скидка должна быть в диапазоне от 0 до 100%")
 
-    factor = 1 - (discount_percent / 100)
-    for item in products:
-        if item["price"] >= min_price_to_discount:
-            new_price = item["price"] * factor
-            item["price"] = round(new_price) if round_to_int else round(new_price, 2)
-    return products
+    min_dec = Decimal(str(min_price_to_discount))
+    factor = Decimal("1") - (Decimal(str(discount_percent)) / Decimal("100"))
+
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, price FROM products WHERE price >= %s",
+                (min_dec,),
+            )
+            rows = cur.fetchall()
+            for row in rows:
+                new_price = Decimal(str(row["price"])) * factor
+                if round_to_int:
+                    final_price = new_price.quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                else:
+                    final_price = new_price.quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                cur.execute(
+                    "UPDATE products SET price = %s WHERE id = %s",
+                    (final_price, row["id"]),
+                )
 
 
 def filter_by_max_price(products: list[dict], max_price: float) -> list[dict]:
-    """Возвращает товары не дороже max_price, отсортированные по цене."""
-    filtered = [item for item in products if item["price"] <= max_price]
-    return sorted(filtered, key=lambda item: item["price"])
+    """Возвращает товары с ценой не выше max_price, отсортированные по цене."""
+    max_dec = Decimal(str(max_price))
+    filtered = [item for item in products if Decimal(str(item["price"])) <= max_dec]
+    return sorted(filtered, key=lambda item: Decimal(str(item["price"])))
 
 
 def get_current_user(headers) -> Optional[dict]:
-    """Возвращает текущего пользователя по cookie сессии или None."""
+    """Возвращает авторизованного пользователя по cookie сессии."""
     cookie_header = headers.get("Cookie")
     if not cookie_header:
         return None
@@ -112,17 +194,29 @@ def get_current_user(headers) -> Optional[dict]:
     if morsel is None:
         return None
 
-    username = STATE["sessions"].get(morsel.value)
-    if not username:
+    user_id = SESSIONS.get(morsel.value)
+    if not user_id:
         return None
-    return STATE["users"].get(username)
+
+    with pymysql.connect(**DB_CONFIG) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT u.id, u.login, u.role_id, r.name AS role_name
+                FROM users u
+                JOIN roles r ON r.id = u.role_id
+                WHERE u.id = %s
+                """,
+                (user_id,),
+            )
+            return cur.fetchone()
 
 
 class ShopHandler(BaseHTTPRequestHandler):
-    """Обработчик запросов для веб-версии магазина."""
+    """HTTP-обработчик запросов веб-приложения."""
 
     def _redirect(self, url: str, extra_headers: Optional[dict] = None) -> None:
-        """Перенаправляет на нужный адрес после POST-запроса."""
+        """Выполняет редирект после обработки POST-формы."""
         body = f'<meta http-equiv="refresh" content="0;url={html.escape(url)}">'
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -133,68 +227,74 @@ class ShopHandler(BaseHTTPRequestHandler):
         self.wfile.write(body.encode("utf-8"))
 
     def do_POST(self) -> None:
-        """Обрабатывает вход, регистрацию, отзывы и управление каталогом."""
+        """Обрабатывает авторизацию, регистрацию и действия администратора."""
         length = int(self.headers.get("Content-Length", "0"))
         raw_body = self.rfile.read(length).decode("utf-8")
         form = parse_qs(raw_body)
         action = form.get("action", [""])[0]
 
-        # Регистрация: первый аккаунт получает роль admin
         if action == "register":
-            username = form.get("username", [""])[0].strip()
+            login = form.get("login", [""])[0].strip()
             password = form.get("password", [""])[0]
-            if len(username) < 2 or len(password) < 4:
+            if len(login) < 2 or len(password) < 4:
                 self._redirect("/?msg=reg_short")
                 return
-            if username in STATE["users"]:
-                self._redirect("/?msg=reg_exists")
-                return
 
-            salt, pw_hash = hash_password(password)
-            role = "admin" if len(STATE["users"]) == 0 else "user"
-            STATE["users"][username] = {
-                "username": username,
-                "salt": salt,
-                "password_hash": pw_hash,
-                "role": role,
-            }
+            user_role_id = get_role_id("User")
+            pw_hash = hash_password(password)
+
+            with pymysql.connect(**DB_CONFIG) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT id FROM users WHERE login = %s", (login,))
+                    if cur.fetchone():
+                        self._redirect("/?msg=reg_exists")
+                        return
+                    cur.execute(
+                        "INSERT INTO users (login, password, role_id) VALUES (%s, %s, %s)",
+                        (login, pw_hash, user_role_id),
+                    )
+                    new_user_id = cur.lastrowid
+
             token = secrets.token_hex(24)
-            STATE["sessions"][token] = username
-            save_state(STATE)
+            SESSIONS[token] = int(new_user_id)
             self._redirect(
                 "/?msg=reg_ok",
                 extra_headers={"Set-Cookie": f"{COOKIE_AUTH}={token}; Path=/; HttpOnly"},
             )
             return
 
-        # Вход
         if action == "login":
-            username = form.get("username", [""])[0].strip()
+            login = form.get("login", [""])[0].strip()
             password = form.get("password", [""])[0]
-            user = STATE["users"].get(username)
-            if not user or not verify_password(password, user["salt"], user["password_hash"]):
+
+            with pymysql.connect(**DB_CONFIG) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT id, login, password FROM users WHERE login = %s",
+                        (login,),
+                    )
+                    user = cur.fetchone()
+
+            if not user or not verify_password(password, user["password"]):
                 self._redirect("/?msg=login_err")
                 return
 
             token = secrets.token_hex(24)
-            STATE["sessions"][token] = username
-            save_state(STATE)
+            SESSIONS[token] = int(user["id"])
             self._redirect(
                 "/?msg=login_ok",
                 extra_headers={"Set-Cookie": f"{COOKIE_AUTH}={token}; Path=/; HttpOnly"},
             )
             return
 
-        # Выход
         if action == "logout":
             cookie_header = self.headers.get("Cookie")
             if cookie_header:
                 cookie = SimpleCookie()
                 cookie.load(cookie_header)
                 morsel = cookie.get(COOKIE_AUTH)
-                if morsel and morsel.value in STATE["sessions"]:
-                    del STATE["sessions"][morsel.value]
-                    save_state(STATE)
+                if morsel and morsel.value in SESSIONS:
+                    del SESSIONS[morsel.value]
             self._redirect(
                 "/?msg=logged_out",
                 extra_headers={"Set-Cookie": f"{COOKIE_AUTH}=; Path=/; Max-Age=0"},
@@ -202,127 +302,108 @@ class ShopHandler(BaseHTTPRequestHandler):
             return
 
         current_user = get_current_user(self.headers)
-
-        # Новый отзыв к товару
-        if action == "add_comment":
-            if not current_user:
-                self._redirect("/?msg=need_login")
-                return
-            try:
-                product_id = int(form.get("product_id", ["0"])[0])
-            except ValueError:
-                self._redirect("/?msg=bad_input")
-                return
-            text = form.get("text", [""])[0].strip()
-            product_exists = any(p["id"] == product_id for p in STATE["products"])
-            if not text or not product_exists:
-                self._redirect("/?msg=empty_comment")
-                return
-
-            STATE["comments"].append(
-                {
-                    "id": STATE["next_comment_id"],
-                    "product_id": product_id,
-                    "author": current_user["username"],
-                    "text": text,
-                    "created_at": time.strftime("%d.%m %H:%M"),
-                }
-            )
-            STATE["next_comment_id"] += 1
-            save_state(STATE)
-            self._redirect("/?msg=comment_ok")
-            return
-
-        # Удаление отзыва (своего или любого для админа)
-        if action == "delete_comment":
-            if not current_user:
-                self._redirect("/?msg=need_login")
-                return
-            try:
-                comment_id = int(form.get("comment_id", ["0"])[0])
-            except ValueError:
-                self._redirect("/?msg=bad_input")
-                return
-            target = next((c for c in STATE["comments"] if c["id"] == comment_id), None)
-            if target and (target["author"] == current_user["username"] or current_user["role"] == "admin"):
-                STATE["comments"] = [c for c in STATE["comments"] if c["id"] != comment_id]
-                save_state(STATE)
-                self._redirect("/?msg=comment_del")
-            else:
-                self._redirect("/?msg=no_access")
-            return
-
-        # Действия админа
-        if not current_user or current_user.get("role") != "admin":
+        is_admin = bool(current_user and current_user.get("role_name") == "Admin")
+        if not is_admin:
             self._redirect("/?msg=no_access")
             return
 
         try:
-            if action == "reset":
-                STATE["products"] = [item.copy() for item in DEFAULT_CATALOG]
-                STATE["next_product_id"] = 5
-                msg = "reset_ok"
-            elif action == "min_price":
+            if action == "min_price":
                 val = float(form.get("min_price", ["0"])[0])
-                raise_prices_below(STATE["products"], val)
+                raise_prices_below_db(val)
                 msg = "min_ok"
             elif action == "discount":
                 disc = float(form.get("discount", ["0"])[0])
                 min_disc_raw = form.get("min_disc", [""])[0].strip()
                 min_disc = float(min_disc_raw) if min_disc_raw else 0.0
-                apply_discount(STATE["products"], disc, min_disc)
+                apply_discount_db(disc, min_disc)
                 msg = "disc_ok"
             elif action == "add_product":
-                name = form.get("name", [""])[0].strip()
+                model = form.get("model", [""])[0].strip()
                 price = float(form.get("price", ["0"])[0])
-                if not name or price < 0:
-                    raise ValueError("Некорректный товар")
-                clean_price = round(price, 2) if price % 1 else int(price)
-                STATE["products"].append(
-                    {"id": STATE["next_product_id"], "name": name, "price": clean_price}
+                warranty_raw = form.get("warranty_months", [""])[0].strip()
+                warranty = int(warranty_raw) if warranty_raw else None
+                category_id = int(form.get("category_id", ["0"])[0])
+                manufacturer_id = int(form.get("manufacturer_id", ["0"])[0])
+
+                if not model or price < 0 or category_id <= 0 or manufacturer_id <= 0:
+                    raise ValueError("Некорректные данные товара")
+
+                price_dec = Decimal(str(price)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
-                STATE["next_product_id"] += 1
+                with pymysql.connect(**DB_CONFIG) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO products (model, price, warranty_months, category_id, manufacturer_id)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (model, price_dec, warranty, category_id, manufacturer_id),
+                        )
                 msg = "added_ok"
+            elif action == "add_category":
+                name = form.get("name", [""])[0].strip()
+                if not name:
+                    raise ValueError("Пустое название категории")
+                with pymysql.connect(**DB_CONFIG) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT IGNORE INTO categories (name) VALUES (%s)",
+                            (name,),
+                        )
+                msg = "cat_ok"
+            elif action == "add_manufacturer":
+                name = form.get("name", [""])[0].strip()
+                if not name:
+                    raise ValueError("Пустое название производителя")
+                with pymysql.connect(**DB_CONFIG) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "INSERT IGNORE INTO manufacturers (name) VALUES (%s)",
+                            (name,),
+                        )
+                msg = "man_ok"
             else:
                 msg = "unknown"
-        except ValueError:
+        except (ValueError, pymysql.MySQLError):
             msg = "bad_input"
 
-        save_state(STATE)
         self._redirect(f"/?msg={msg}")
 
     def do_GET(self) -> None:
-        """Рендерит страницу магазина в нежно-розовом оформлении."""
+        """Формирует HTML-страницу с актуальными данными из tech_shop_db."""
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         current_user = get_current_user(self.headers)
-        is_admin = bool(current_user and current_user.get("role") == "admin")
+        is_admin = bool(current_user and current_user.get("role_name") == "Admin")
+
+        all_products = fetch_products()
+        categories = fetch_categories()
+        manufacturers = fetch_manufacturers()
 
         max_price_val = params.get("max_price", [""])[0].strip()
-        shown_items = STATE["products"]
+        shown_items = all_products
         if max_price_val:
             try:
-                shown_items = filter_by_max_price(STATE["products"], float(max_price_val))
+                shown_items = filter_by_max_price(all_products, float(max_price_val))
             except ValueError:
                 max_price_val = ""
 
         messages = {
-            "reg_ok": ("ok", "Аккаунт создан! Если ты первая — у тебя теперь права админа."),
-            "reg_short": ("err", "Имя от 2 символов, пароль от 4 символов."),
-            "reg_exists": ("err", "Такое имя уже занято, попробуй другое."),
-            "login_ok": ("ok", "С возвращением! Ты вошла в аккаунт."),
-            "login_err": ("err", "Неверное имя или пароль."),
-            "logged_out": ("info", "Ты вышла из аккаунта."),
-            "need_login": ("err", "Сначала войди или зарегистрируйся, чтобы оставить отзыв."),
-            "no_access": ("err", "Это действие доступно только администратору."),
-            "min_ok": ("ok", "Минимальная цена обновлена."),
-            "disc_ok": ("ok", "Скидка применена."),
-            "reset_ok": ("info", "Каталог вернулся к исходным товарам."),
-            "added_ok": ("ok", "Новый товар добавлен."),
-            "comment_ok": ("ok", "Отзыв добавлен."),
-            "comment_del": ("info", "Отзыв удалён."),
-            "empty_comment": ("err", "Напиши текст отзыва и выбери товар."),
-            "bad_input": ("err", "Проверь числа в форме (скидка от 0 до 100)."),
+            "reg_ok": ("ok", "Регистрация выполнена."),
+            "reg_short": ("err", "Логин от 2 символов, пароль от 4 символов."),
+            "reg_exists": ("err", "Такой логин уже занят."),
+            "login_ok": ("ok", "Вход выполнен."),
+            "login_err": ("err", "Неверный логин или пароль."),
+            "logged_out": ("info", "Выход выполнен."),
+            "no_access": ("err", "Доступно только администратору."),
+            "min_ok": ("ok", "Минимальная цена обновлена в БД."),
+            "disc_ok": ("ok", "Скидка применена в БД."),
+            "added_ok": ("ok", "Товар добавлен в БД."),
+            "cat_ok": ("ok", "Категория добавлена."),
+            "man_ok": ("ok", "Производитель добавлен."),
+            "bad_input": ("err", "Проверь введённые данные."),
         }
         msg_code = params.get("msg", [""])[0]
         banner_html = ""
@@ -330,77 +411,30 @@ class ShopHandler(BaseHTTPRequestHandler):
             kind, text = messages[msg_code]
             banner_html = f'<div class="banner {kind}">{html.escape(text)}</div>'
 
-        cards_html = ""
+        rows_html = ""
         for item in shown_items:
-            pid = item["id"]
-            item_comments = [c for c in STATE["comments"] if c["product_id"] == pid]
-            if item_comments:
-                comments_list_html = ""
-                for c in item_comments:
-                    can_del = bool(
-                        current_user
-                        and (c["author"] == current_user["username"] or is_admin)
-                    )
-                    del_btn = ""
-                    if can_del:
-                        del_btn = f"""
-                        <form method="post" class="inline-form">
-                          <input type="hidden" name="action" value="delete_comment">
-                          <input type="hidden" name="comment_id" value="{c['id']}">
-                          <button type="submit" class="btn-del" title="Удалить">×</button>
-                        </form>
-                        """
-                    comments_list_html += f"""
-                    <div class="comment-item">
-                      <div class="comment-top">
-                        <span class="comment-author">{html.escape(c['author'])}</span>
-                        <span class="comment-meta">{html.escape(c['created_at'])} {del_btn}</span>
-                      </div>
-                      <p class="comment-text">{html.escape(c['text'])}</p>
-                    </div>
-                    """
-            else:
-                comments_list_html = '<p class="no-comments">Отзывов пока нет — напиши первой.</p>'
-
-            cards_html += f"""
-            <article class="product-card">
-              <div class="product-head">
-                <span class="product-name">{html.escape(str(item['name']))}</span>
-                <span class="product-price">{html.escape(str(item['price']))} ₽</span>
-              </div>
-              <div class="comments-box">
-                {comments_list_html}
-              </div>
-            </article>
-            """
-
-        if not cards_html:
-            cards_html = '<div class="card empty">Под такой бюджет ничего не нашлось.</div>'
-
-        if STATE["products"]:
-            all_options = "".join(
-                f'<option value="{p["id"]}">{html.escape(str(p["name"]))}</option>'
-                for p in STATE["products"]
+            warranty_text = (
+                f"{item['warranty_months']} мес."
+                if item["warranty_months"] is not None
+                else "—"
             )
-            comment_form_html = f"""
-            <section class="card">
-              <h2>Оставить отзыв</h2>
-              <form method="post" class="row-form">
-                <input type="hidden" name="action" value="add_comment">
-                <select name="product_id" required>{all_options}</select>
-                <input type="text" name="text" placeholder="Как тебе штучка? Напиши отзыв..." required>
-                <button type="submit" class="btn-primary">Отправить</button>
-              </form>
-            </section>
+            rows_html += f"""
+            <tr>
+              <td><strong>{html.escape(str(item['model']))}</strong></td>
+              <td>{html.escape(str(item['category_name']))}</td>
+              <td>{html.escape(str(item['manufacturer_name']))}</td>
+              <td>{html.escape(warranty_text)}</td>
+              <td class="price">{html.escape(str(item['price']))} ₽</td>
+            </tr>
             """
-        else:
-            comment_form_html = ""
+
+        if not rows_html:
+            rows_html = '<tr><td colspan="5" class="empty">Товаров по заданному бюджету не найдено.</td></tr>'
 
         if current_user:
-            role_label = "админ" if is_admin else "покупатель"
             header_account = f"""
             <div class="user-pill">
-              <span>{html.escape(current_user['username'])} · <em>{role_label}</em></span>
+              <span>{html.escape(current_user['login'])} ({html.escape(current_user['role_name'])})</span>
               <form method="post" class="inline-form">
                 <input type="hidden" name="action" value="logout">
                 <button type="submit" class="btn-soft">Выйти</button>
@@ -410,20 +444,14 @@ class ShopHandler(BaseHTTPRequestHandler):
             auth_section = ""
         else:
             header_account = '<div class="user-pill"><span>Гость</span></div>'
-            first_hint = (
-                "Первый зарегистрированный аккаунт автоматически станет админом."
-                if len(STATE["users"]) == 0
-                else "Войди в свой аккаунт или создай новый."
-            )
-            auth_section = f"""
+            auth_section = """
             <section class="card">
-              <h2>Вход или регистрация</h2>
-              <p class="hint">{first_hint}</p>
+              <h2>Вход и регистрация</h2>
               <div class="two-cols">
                 <form method="post" class="stack-form">
                   <div class="form-title">Вход</div>
                   <input type="hidden" name="action" value="login">
-                  <input type="text" name="username" placeholder="Имя пользователя" required>
+                  <input type="text" name="login" placeholder="Логин" required>
                   <input type="password" name="password" placeholder="Пароль" required>
                   <button type="submit" class="btn-primary">Войти</button>
                 </form>
@@ -431,42 +459,60 @@ class ShopHandler(BaseHTTPRequestHandler):
                 <form method="post" class="stack-form">
                   <div class="form-title">Регистрация</div>
                   <input type="hidden" name="action" value="register">
-                  <input type="text" name="username" placeholder="Придумай имя" required>
+                  <input type="text" name="login" placeholder="Логин" required>
                   <input type="password" name="password" placeholder="Пароль (от 4 символов)" required>
-                  <button type="submit" class="btn-accent">Создать аккаунт</button>
+                  <button type="submit" class="btn-soft">Зарегистрироваться</button>
                 </form>
               </div>
             </section>
             """
 
         if is_admin:
-            admin_section = """
+            cat_options = "".join(
+                f'<option value="{c["id"]}">{html.escape(str(c["name"]))}</option>'
+                for c in categories
+            )
+            man_options = "".join(
+                f'<option value="{m["id"]}">{html.escape(str(m["name"]))}</option>'
+                for m in manufacturers
+            )
+            admin_section = f"""
             <section class="card admin-card">
-              <h2>Управление ценами и каталогом</h2>
+              <h2>Панель администратора</h2>
 
               <form method="post" class="row-form">
                 <input type="hidden" name="action" value="min_price">
-                <input type="number" step="any" name="min_price" placeholder="Поднять цены ниже (напр. 500)" required>
-                <button type="submit" class="btn-primary">Поднять до порога</button>
+                <input type="number" step="any" name="min_price" placeholder="Минимальная цена" required>
+                <button type="submit" class="btn-primary">Поднять цены</button>
               </form>
 
               <form method="post" class="row-form">
                 <input type="hidden" name="action" value="discount">
-                <input type="number" step="any" name="discount" placeholder="Скидка % (0–100)" required>
-                <input type="number" step="any" name="min_disc" placeholder="От цены (необяз.)">
-                <button type="submit" class="btn-accent">Сделать скидку</button>
+                <input type="number" step="any" name="discount" placeholder="Скидка, %" required>
+                <input type="number" step="any" name="min_disc" placeholder="От суммы (необязательно)">
+                <button type="submit" class="btn-primary">Применить скидку</button>
               </form>
 
               <form method="post" class="row-form">
                 <input type="hidden" name="action" value="add_product">
-                <input type="text" name="name" placeholder="Название товара" required>
-                <input type="number" step="any" name="price" placeholder="Цена ₽" required>
+                <input type="text" name="model" placeholder="Модель товара" required>
+                <input type="number" step="0.01" name="price" placeholder="Цена" required>
+                <input type="number" name="warranty_months" placeholder="Гарантия (мес.)">
+                <select name="category_id" required>{cat_options}</select>
+                <select name="manufacturer_id" required>{man_options}</select>
                 <button type="submit" class="btn-primary">Добавить товар</button>
               </form>
 
               <form method="post" class="row-form">
-                <input type="hidden" name="action" value="reset">
-                <button type="submit" class="btn-soft">Вернуть базовый каталог</button>
+                <input type="hidden" name="action" value="add_category">
+                <input type="text" name="name" placeholder="Новая категория" required>
+                <button type="submit" class="btn-soft">Добавить категорию</button>
+              </form>
+
+              <form method="post" class="row-form">
+                <input type="hidden" name="action" value="add_manufacturer">
+                <input type="text" name="name" placeholder="Новый производитель" required>
+                <button type="submit" class="btn-soft">Добавить производителя</button>
               </form>
             </section>
             """
@@ -478,19 +524,18 @@ class ShopHandler(BaseHTTPRequestHandler):
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Techno Shop</title>
+  <title>Tech Shop</title>
   <style>
     * {{ box-sizing: border-box; }}
     body {{
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: linear-gradient(180deg, #fff5f8 0%, #fde8ef 100%);
-      color: #3b1f2b;
-      min-height: 100vh;
+      background: #fff4f8;
+      color: #2b1822;
       padding: 28px 16px 60px;
     }}
     .wrap {{
-      max-width: 780px;
+      max-width: 920px;
       margin: 0 auto;
     }}
     header {{
@@ -503,38 +548,36 @@ class ShopHandler(BaseHTTPRequestHandler):
     }}
     h1 {{
       margin: 0;
-      font-size: 28px;
-      color: #831843;
+      font-size: 26px;
+      color: #6b143b;
     }}
     .subtitle {{
       margin: 4px 0 0;
-      color: #9d4b6c;
+      color: #8c4a67;
       font-size: 14px;
     }}
     h2 {{
       margin: 0 0 12px;
       font-size: 18px;
-      color: #831843;
+      color: #6b143b;
     }}
     .card {{
       background: #ffffff;
-      border: 1px solid #f7c6d7;
-      border-radius: 18px;
-      padding: 20px;
+      border: 1px solid #f4c2d5;
+      border-radius: 14px;
+      padding: 18px 20px;
       margin-bottom: 16px;
-      box-shadow: 0 8px 24px rgba(190, 24, 93, 0.07);
     }}
     .admin-card {{
-      background: #fff9fb;
-      border-color: #f49cbb;
+      border-color: #e88fb2;
     }}
     .user-pill {{
       background: #ffffff;
-      border: 1px solid #f4a8c2;
+      border: 1px solid #f4c2d5;
       border-radius: 999px;
-      padding: 7px 14px;
+      padding: 6px 14px;
       font-size: 13px;
-      color: #831843;
+      color: #6b143b;
       display: flex;
       align-items: center;
       gap: 10px;
@@ -550,172 +593,110 @@ class ShopHandler(BaseHTTPRequestHandler):
     .two-cols {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 16px;
+      gap: 14px;
     }}
     .stack-form {{
       display: flex;
       flex-direction: column;
       gap: 10px;
-      background: #fff7fa;
+      background: #fff9fb;
       padding: 14px;
-      border-radius: 14px;
-      border: 1px solid #fbd5e2;
+      border-radius: 12px;
+      border: 1px solid #f8d7e4;
     }}
     .form-title {{
       font-weight: 600;
-      color: #9d174d;
-      font-size: 15px;
+      color: #6b143b;
+      font-size: 14px;
     }}
     input, select {{
-      background: #fff9fb;
-      border: 1px solid #f3b6cb;
-      color: #3b1f2b;
-      padding: 10px 12px;
-      border-radius: 11px;
+      background: #ffffff;
+      border: 1px solid #eab3c8;
+      color: #2b1822;
+      padding: 9px 12px;
+      border-radius: 10px;
       font-size: 14px;
       flex: 1;
       min-width: 140px;
     }}
     input:focus, select:focus {{
       outline: none;
-      border-color: #ec4899;
-      box-shadow: 0 0 0 3px rgba(236, 72, 153, 0.15);
+      border-color: #d6336c;
     }}
     button {{
       border: none;
-      border-radius: 11px;
-      padding: 10px 16px;
+      border-radius: 10px;
+      padding: 9px 15px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
     }}
     .btn-primary {{
-      background: #ec4899;
+      background: #d6336c;
       color: #ffffff;
     }}
-    .btn-primary:hover {{ background: #db2777; }}
-    .btn-accent {{
-      background: #f472b6;
-      color: #ffffff;
-    }}
-    .btn-accent:hover {{ background: #e855a2; }}
+    .btn-primary:hover {{ background: #b82558; }}
     .btn-soft {{
-      background: #fce7f3;
-      color: #9d174d;
+      background: #fce3ed;
+      color: #6b143b;
       padding: 7px 12px;
       font-size: 13px;
     }}
-    .btn-soft:hover {{ background: #fbcfe8; }}
-    .btn-del {{
-      background: transparent;
-      color: #be185d;
-      padding: 0 4px;
-      font-size: 16px;
-      line-height: 1;
-    }}
-    .btn-del:hover {{ color: #831843; }}
+    .btn-soft:hover {{ background: #f9cade; }}
     .reset-link {{
-      color: #9d4b6c;
+      color: #8c4a67;
       font-size: 14px;
       text-decoration: none;
       padding: 0 4px;
     }}
     .reset-link:hover {{ text-decoration: underline; }}
-    .products-grid {{
-      display: grid;
-      gap: 14px;
-      margin-bottom: 16px;
+    table {{
+      width: 100%;
+      border-collapse: collapse;
     }}
-    .product-card {{
-      background: #ffffff;
-      border: 1px solid #f7c6d7;
-      border-radius: 18px;
-      padding: 18px 20px;
-      box-shadow: 0 6px 20px rgba(190, 24, 93, 0.06);
-    }}
-    .product-head {{
-      display: flex;
-      justify-content: space-between;
-      align-items: baseline;
-      gap: 12px;
-      padding-bottom: 12px;
-      border-bottom: 1px dashed #f5c2d4;
-    }}
-    .product-name {{
-      font-size: 18px;
-      font-weight: 700;
-      color: #4a192c;
-    }}
-    .product-price {{
-      font-size: 17px;
-      font-weight: 700;
-      color: #db2777;
-    }}
-    .comments-box {{
-      margin-top: 12px;
-    }}
-    .comment-item {{
-      background: #fff5f8;
-      border-radius: 12px;
-      padding: 9px 12px;
-      margin-bottom: 8px;
-    }}
-    .comment-item:last-child {{ margin-bottom: 0; }}
-    .comment-top {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 12px;
-      margin-bottom: 3px;
-    }}
-    .comment-author {{
-      font-weight: 600;
-      color: #9d174d;
-    }}
-    .comment-meta {{
-      color: #a6637e;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }}
-    .comment-text {{
-      margin: 0;
+    th, td {{
+      padding: 11px 12px;
+      border-bottom: 1px solid #f9dce7;
+      text-align: left;
       font-size: 14px;
-      color: #3b1f2b;
-      word-break: break-word;
     }}
-    .no-comments {{
-      margin: 0;
-      font-size: 13px;
-      color: #a6637e;
+    th {{
+      color: #8c4a67;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
     }}
-    .hint {{
-      margin: -4px 0 14px;
-      font-size: 13px;
-      color: #9d4b6c;
+    tr:last-child td {{ border-bottom: none; }}
+    .price, th:last-child {{
+      text-align: right;
+    }}
+    .price {{
+      font-weight: 700;
+      color: #b82558;
+      font-variant-numeric: tabular-nums;
     }}
     .empty {{
       text-align: center;
-      color: #9d4b6c;
+      color: #8c4a67;
+      padding: 20px;
     }}
     .banner {{
-      padding: 12px 16px;
-      border-radius: 14px;
+      padding: 11px 15px;
+      border-radius: 12px;
       margin-bottom: 16px;
       font-size: 14px;
-      font-weight: 500;
     }}
-    .banner.ok {{ background: #dcfce7; border: 1px solid #86efac; color: #166534; }}
-    .banner.err {{ background: #ffe4e6; border: 1px solid #fda4af; color: #9f1239; }}
-    .banner.info {{ background: #fce7f3; border: 1px solid #f9a8d4; color: #9d174d; }}
+    .banner.ok {{ background: #e6f7ed; border: 1px solid #9ad6b0; color: #1b5e34; }}
+    .banner.err {{ background: #fde8ec; border: 1px solid #f2a7b5; color: #8a1932; }}
+    .banner.info {{ background: #fce8f1; border: 1px solid #f3b5cf; color: #6b143b; }}
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div>
-        <h1>Techno Shop</h1>
-        <p class="subtitle">Магазинчик с фильтром по бюджету, аккаунтами и отзывами</p>
+        <h1>Tech Shop</h1>
+        <p class="subtitle">Каталог товаров, категории, производители и управление ценами</p>
       </div>
       {header_account}
     </header>
@@ -725,19 +706,31 @@ class ShopHandler(BaseHTTPRequestHandler):
     {auth_section}
 
     <section class="card">
-      <h2>Подобрать по бюджету</h2>
+      <h2>Фильтр по бюджету</h2>
       <form method="get" class="row-form">
-        <input type="number" step="any" name="max_price" value="{html.escape(max_price_val)}" placeholder="Хватит до скольких ₽? (напр. 750)">
-        <button type="submit" class="btn-primary">Показать</button>
+        <input type="number" step="any" name="max_price" value="{html.escape(max_price_val)}" placeholder="Максимальная цена">
+        <button type="submit" class="btn-primary">Применить</button>
         <a href="/" class="reset-link">Сбросить</a>
       </form>
     </section>
 
-    <div class="products-grid">
-      {cards_html}
-    </div>
-
-    {comment_form_html}
+    <section class="card">
+      <h2>Каталог</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Модель</th>
+            <th>Категория</th>
+            <th>Производитель</th>
+            <th>Гарантия</th>
+            <th>Цена</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows_html}
+        </tbody>
+      </table>
+    </section>
 
     {admin_section}
   </div>
@@ -750,11 +743,12 @@ class ShopHandler(BaseHTTPRequestHandler):
         self.wfile.write(page.encode("utf-8"))
 
     def log_message(self, format: str, *args) -> None:
-        """Не печатает служебные логи каждого запроса."""
+        """Отключает вывод каждого HTTP-запроса в консоль."""
         return
 
 
 if __name__ == "__main__":
+    ensure_default_roles()
     server = HTTPServer(("127.0.0.1", 8000), ShopHandler)
-    print("Сайт запущен: http://127.0.0.1:8000")
+    print("Сервер запущен: http://127.0.0.1:8000")
     server.serve_forever()
